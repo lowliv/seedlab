@@ -1,11 +1,11 @@
 """
 This is the RaspberryPi component of the Final Demo.
-The robot finds marker 0, drives up to it, reads the colored arrow next to it (green = turn left, red = turn right),
-turns 90 degrees that way, finds the next marker, and repeats until it reaches a marker with no arrow (end of the path).
+The purpose is to find each ArUco marker, drive up to it, read the arrow beside it,
+and turn left or right until the robot reaches the last marker.
 
 To use, ensure the lcd and camera are properly connected to the pi. If no .pkl files are present, run getImages.py followed by calibration.py to generate them.
-Place the robot 2 to 5 ft from the first marker (it does not need to be facing it) and run the program.
-Press q in the video window (or ctrl+c) to quit. A stop command is sent to the arduino on the way out.
+Place the robot 2 to 5 ft from the first marker and run the program.
+Press q in the video window (or ctrl+c) to quit.
 """
 import math
 import struct
@@ -22,26 +22,23 @@ import time
 import threading
 import queue
 
-# constant library
+# constants for the program
 ARDUINO_ADDR = 8
 MARKER_FT = 1.935 / 12
 FOV_DEG = 53.5
-TARGET_ID = 0           # every marker is id=0
+TARGET_ID = 0
 STOP_DIST_FT = 1.2
 ALIGN_WAIT_S = 1.8
-ALIGN_TOL_DEG = 4.0          # allowable error in deg
-ALIGN_STABLE_FRAMES = 4     # required stable frames
-ALIGN_CORRECT_INTERVAL_S = 0.15  # time between correction rotations
+ALIGN_TOL_DEG = 4.0
+ALIGN_STABLE_FRAMES = 4
+ALIGN_CORRECT_INTERVAL_S = 0.15
 TURN_WAIT_S = 2.0
-ARROW_TIMEOUT_S = 3.0   # time not detecting arrow to detemine completion
-ARROW_FRAC = 0.2        # fraction of the side region that must contrast with the paper
-SHOW_VIDEO = True       # or False if headless
+ARROW_TIMEOUT_S = 3.0
+ARROW_FRAC = 0.2
+SHOW_VIDEO = True
 
-
-
-# index 0: mode
-# index 1-4: angle in deg (+: ccw, -: cw)
-# index 5-8: distance in inches
+# modes for communicating with the arduino
+# angle is in degrees and distance is converted from feet to inches
 MODE_GOTO = 0
 MODE_TRACK = 1
 MODE_SEARCH = 2
@@ -120,12 +117,12 @@ fx_dist = cameraMatrix[0, 0]
 cx = cameraMatrix[0, 2]
 
 
-# sends one command to the arduino. m = mode, a = angle (deg), d = distance (ft, converted to inches here)
+# sends one command to the arduino
 def send_arduino(m, a, d):
     d = d * 12
     data = list(struct.pack("<ff", a, d))
 
-    # a dropped i2c write on a one-shot command (turn, stop) would ruin a run, so retry a few times
+    # retry if the i2c write fails
     for _ in range(3):
         try:
             i2c.write_i2c_block_data(ARDUINO_ADDR, m, data)
@@ -137,7 +134,7 @@ def send_arduino(m, a, d):
     return False
 
 
-# reads a frame (blocks until it gets one) and undistorts it
+# gets a frame and corrects lens distortion
 def grab():
     while True:
         ok, frame = cam.read()
@@ -165,7 +162,7 @@ def show(frame, text, c=None):
         raise KeyboardInterrupt
 
 
-# waits while still pulling frames, so the camera buffer isn't full of stale frames when we start looking again
+# waits while continuing to pull camera frames
 def wait(sec):
     t0 = time.time()
     while time.time() - t0 < sec:
@@ -173,7 +170,8 @@ def wait(sec):
         show(frame, "waiting")
 
 
-# finds the closest marker & returns (angle in deg, dist in ft, corners as 4x2) or None if no marker
+# finds the closest marker with TARGET_ID
+# returns angle, distance, and marker corners, or None if no marker is found
 def get_marker(frame):
     corners, ids, _ = detector.detectMarkers(
         cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -196,7 +194,7 @@ def get_marker(frame):
             for k in range(4)
         ])
 
-        # biggest side = closest marker
+        # biggest side is the closest marker
         if side > best_side:
             best = c
             best_side = side
@@ -211,7 +209,7 @@ def get_marker(frame):
     return angle, dist, best
 
 
-# detect dark-on-paper contrast beside the central marker; no hue or shape tests.
+# checks for dark contrast beside the marker
 def contrast_fraction(region):
     if region.size == 0 or min(region.shape[:2]) < 3:
         return 0.0
@@ -226,14 +224,15 @@ def contrast_fraction(region):
     return float(np.count_nonzero(gray <= threshold)) / gray.size
 
 
-# returns 90 for contrast on the left, -90 on the right, or None if unclear.
+# reads the arrow beside the marker
+# returns 90 for left, -90 for right, or None if no arrow is found
 def read_arrow(frame, c):
     xA, yA, wA, hA = cv2.boundingRect(c)
     frame_h, frame_w = frame.shape[:2]
     y1 = max(0, yA + hA // 4)
     y2 = min(frame_h, yA + 3 * hA // 4)
 
-    # compare both complete side regions, as in the previous contrast version.
+    # gets the regions on either side of the marker
     if xA - wA < 0 or xA + 2 * wA > frame_w or y2 <= y1:
         return None
     left_reg = frame[y1:y2, xA - wA:xA]
@@ -241,11 +240,13 @@ def read_arrow(frame, c):
     left_score = contrast_fraction(left_reg)
     right_score = contrast_fraction(right_reg)
 
+    # checks which side has more contrast
     if left_score >= ARROW_FRAC and left_score - right_score >= 0.08:
         return 90
     if right_score >= ARROW_FRAC and right_score - left_score >= 0.08:
         return -90
-    # no clear contrast result: use the validated color detector unchanged.
+
+    # checks arrow color if contrast is unclear
     green_hsv = cv2.cvtColor(left_reg, cv2.COLOR_BGR2HSV)
     red_hsv = cv2.cvtColor(right_reg, cv2.COLOR_BGR2HSV)
 
@@ -268,7 +269,7 @@ dist = 0
 final_msg = "STOPPED"
 
 try:
-    # start spinning (ccw) to find the first marker
+    # start spinning to find the first marker
     send_arduino(MODE_SEARCH, angle, dist)
     print(f"Mode: {MODE_SEARCH}, angle: {angle}, dist: {dist}")
 
@@ -276,7 +277,7 @@ try:
     while True:
         target = markers_done + 1
 
-        # wait until marker is detected
+        # wait until the marker is visible
         if markers_done == 0:
             send_lcd("SEARCHING")
         else:
@@ -289,7 +290,7 @@ try:
             if m is not None:
                 break
 
-        # point at selected marker
+        # point the robot at the marker
         print("Found marker!")
         angle, dist, c = m
         send_arduino(MODE_GOTO, angle, 0)
@@ -298,6 +299,7 @@ try:
         aligned_frames = 0
         last_correction = time.time()
 
+        # align the marker before driving forward
         while aligned_frames < ALIGN_STABLE_FRAMES:
             frame = grab()
             m = get_marker(frame)
@@ -310,7 +312,7 @@ try:
                 else:
                     aligned_frames = 0
 
-                    # correct the heading without moving forward
+                    # correct the heading
                     if time.time() - last_correction >= ALIGN_CORRECT_INTERVAL_S:
                         send_arduino(MODE_GOTO, angle, 0)
                         print(f"Aligning: {angle:+.1f} deg")
@@ -325,7 +327,7 @@ try:
 
         print(f"Aligned! Angle: {angle:+.1f} deg")
 
-        # drive toward selected marker
+        # drive toward the marker
         while True:
             frame = grab()
             m = get_marker(frame)
@@ -346,7 +348,7 @@ try:
 
             show(frame, text, m[2] if m else None)
 
-        # close enough, stop and read arrow
+        # stop at the marker and read the arrow
         markers_done += 1
         print("Close enough")
         send_lcd(f"ARRIVED #{markers_done}")
@@ -372,13 +374,13 @@ try:
                 turn = pending_turn
             show(frame, "reading arrow", m[2] if m else None)
 
-        # no arrow handling
+        # no arrow means this is the last marker
         if turn is None:
             print("No arrow, end of path")
             final_msg = f"DONE {markers_done} MARKERS"
             break
 
-        # turn 90 deg in correct direction, loop back to find next marker
+        # turn 90 degrees in the direction of the arrow
         print("Green detected" if turn > 0 else "Red detected")
         send_lcd(f"#{markers_done} {'LEFT' if turn > 0 else 'RIGHT'}")
         send_arduino(MODE_GOTO, turn, dist)
